@@ -9,10 +9,10 @@
 
 namespace {
 
-constexpr int blockWidth = 32;
+constexpr int blockWidth = 8;
 constexpr int blockHeight = 8;
 
-__global__ void traceRows(lens::View<float> view, lens::View<double> preciseView,
+__global__ void traceRows(lens::View<float> view, unsigned* queue,
                           lens::Pixel* frame, int width, int fullHeight, int rowStart,
                           int rowCount) {
     const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -33,27 +33,42 @@ __global__ void traceRows(lens::View<float> view, lens::View<double> preciseView
     // используем двойную точность для начальных условий и всех шагов Рунге — Кутты.
     constexpr float lower = static_cast<float>(lens::criticalImpact - 0.035);
     constexpr float upper = static_cast<float>(lens::criticalImpact + 0.035);
-    lens::Pixel pixel;
+    const unsigned index=static_cast<unsigned>(localY)*width+x;
     if (impactSquared >= lower * lower && impactSquared <= upper * upper) {
+        queue[1+atomicAdd(queue,1u)]=index;
+        return;
+    }
+    frame[index]=lens::tracePixel(view,screenX,screenY);
+}
+
+// Собираем дорогие лучи в плотные группы, чтобы остальные потоки
+// не ждали четырёх проходов двойной точности внутри каждой группы.
+__global__ void traceRing(lens::View<double> preciseView,const unsigned* queue,
+                          lens::Pixel* frame,int width,int fullHeight,int rowStart) {
+    // Четыре соседних потока рассчитывают субпиксели одного луча.
+    const unsigned lane = threadIdx.x % 4;
+    const unsigned mask = 15u << (threadIdx.x % 32 - lane);
+    const unsigned first = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
+    for (unsigned i = first; i < queue[0]; i += blockDim.x * gridDim.x / 4) {
+        const unsigned index = queue[i + 1];
+        const int x = index % width;
+        const int y = rowStart + index / width;
         const double preciseX = (2.0 * x + 1.0) / width - 1.0;
         const double preciseY = (2.0 * y + 1.0) / fullHeight - 1.0;
-        // У границы тени усредняем четыре направления внутри пикселя.
-        int red=0, green=0, blue=0;
-        for (int sample=0; sample<4; ++sample) {
-            double dx=(sample & 1 ? 0.5 : -0.5)/width;
-            double dy=(sample & 2 ? 0.5 : -0.5)/fullHeight;
-            auto color=lens::tracePixel(preciseView, preciseX+dx, preciseY+dy);
-            red+=color.red;
-            green+=color.green;
-            blue+=color.blue;
+        const double dx = (lane & 1 ? 0.5 : -0.5) / width;
+        const double dy = (lane & 2 ? 0.5 : -0.5) / fullHeight;
+        const auto color = lens::tracePixel(preciseView, preciseX + dx, preciseY + dy);
+        // Для суммы четырёх байтов достаточно десяти бит на канал.
+        unsigned sum = color.red | (unsigned(color.green) << 10) | (unsigned(color.blue) << 20);
+        sum += __shfl_xor_sync(mask, sum, 1, 4);
+        sum += __shfl_xor_sync(mask, sum, 2, 4);
+        if (lane == 0) {
+            sum += 2u + (2u << 10) + (2u << 20);
+            frame[index] = {static_cast<unsigned char>(sum >> 2),
+                            static_cast<unsigned char>(sum >> 12),
+                            static_cast<unsigned char>(sum >> 22)};
         }
-        pixel={static_cast<unsigned char>((red+2)/4), static_cast<unsigned char>((green+2)/4),
-               static_cast<unsigned char>((blue+2)/4)};
-    } else {
-        pixel = lens::tracePixel(view, screenX, screenY);
     }
-
-    frame[static_cast<std::size_t>(localY) * width + x] = pixel;
 }
 
 } // namespace
@@ -70,6 +85,8 @@ struct CudaLens::Buffers {
         if (staging) cudaFreeHost(staging);
         if (devicePixels) cudaFree(devicePixels);
         staging = nullptr;
+        if (queue) cudaFree(queue);
+        queue = nullptr;
         devicePixels = nullptr;
         capacity = 0;
     }
@@ -83,6 +100,7 @@ struct CudaLens::Buffers {
         if (cudaMalloc(reinterpret_cast<void**>(&devicePixels), bytes) != cudaSuccess) {
             return false;
         }
+        if (cudaMalloc(&queue,(bytes/sizeof(lens::Pixel)+1)*sizeof(unsigned))!=cudaSuccess) return false;
         capacity = bytes;
         void* pinned = nullptr;
         if (cudaMallocHost(&pinned, bytes) == cudaSuccess) {
@@ -97,6 +115,7 @@ struct CudaLens::Buffers {
 
     cudaStream_t stream{};
     cudaEvent_t complete{};
+    unsigned* queue{};
     lens::Pixel* devicePixels{};
     void* staging{};
     std::size_t capacity{};
@@ -148,6 +167,7 @@ bool CudaLens::render(const lens::View<double>& view, lens::Pixel* out, int widt
         rowCount <= 0 || rowCount > fullHeight || rowStart > fullHeight - rowCount) {
         return false;
     }
+    if (static_cast<std::size_t>(width)*rowCount >= std::numeric_limits<unsigned>::max()) return false;
     const std::size_t rowBytes = static_cast<std::size_t>(width) * sizeof(lens::Pixel);
     if (std::numeric_limits<std::size_t>::max() / rowBytes < static_cast<std::size_t>(rowCount)) {
         return false;
@@ -164,9 +184,13 @@ bool CudaLens::render(const lens::View<double>& view, lens::Pixel* out, int widt
     const dim3 grid(1u + (static_cast<unsigned>(width) - 1u) / block.x,
                     1u + (static_cast<unsigned>(rowCount) - 1u) / block.y);
     const lens::View<float> floatView = lens::castView<float>(view);
+    if(cudaMemsetAsync(buffers->queue,0,sizeof(unsigned),buffers->stream)!=cudaSuccess) return disable();
     traceRows<<<grid, block, 0, buffers->stream>>>(
-        floatView, view, buffers->devicePixels, width, fullHeight, rowStart, rowCount);
+        floatView, buffers->queue, buffers->devicePixels, width, fullHeight, rowStart, rowCount);
     if (cudaGetLastError() != cudaSuccess) return disable();
+
+    traceRing<<<256,64,0,buffers->stream>>>(view,buffers->queue,buffers->devicePixels,width,fullHeight,rowStart);
+    if(cudaGetLastError()!=cudaSuccess) return disable();
 
     if (buffers->staging) {
         if (cudaMemcpyAsync(buffers->staging, buffers->devicePixels, bytes, cudaMemcpyDeviceToHost,

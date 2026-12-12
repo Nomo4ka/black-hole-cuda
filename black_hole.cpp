@@ -234,6 +234,8 @@ struct Camera {
     double yaw{0.20};
     double pitch{0.34};
     double zoom{1.0};
+    double spin{0.85};
+    bool jets{true};
 
     void orbit(double horizontal, double vertical) {
         yaw = std::remainder(yaw + horizontal, 2 * pi);
@@ -281,7 +283,7 @@ struct LensView : lens::View<double> {
             {-std::sin(camera.yaw) * std::sin(camera.pitch), std::cos(camera.pitch),
              -std::cos(camera.yaw) * std::sin(camera.pitch)},
             std::max(41.0, 40.0 / sceneAspect), 0.0,
-            std::tan(19.0 * pi / 180.0) * camera.zoom, sceneAspect, simulationTime
+            std::tan(19.0 * pi / 180.0) * camera.zoom, sceneAspect, simulationTime, camera.spin, camera.jets
           } {
         lapse = std::sqrt(1.0 - horizon / radius);
     }
@@ -389,7 +391,7 @@ private:
         if (accelerator.available()) {
             frame = makeFrame(true);
             // Быстрый кадр передаём за один раз. Детальный кадр можно отменить между полосами.
-            const int stripHeight = preview ? frame->height : 128;
+            const int stripHeight = preview ? frame->height : 512;
             for (int row = 0; row < frame->height; row += stripHeight) {
                 if (abandoned()) return;
                 Pixel* target = frame->pixels.data() + static_cast<std::size_t>(row) * frame->width;
@@ -542,6 +544,8 @@ struct App {
                              qualityId, textFont);
         rotation = addControl(L"BUTTON", L"Автоповорот", WS_TABSTOP | BS_PUSHBUTTON,
                               rotationId, textFont);
+        spinButton = addControl(L"BUTTON",L"Спин +0.85",WS_TABSTOP,113,textFont);
+        jetButton = addControl(L"BUTTON",L"Джеты: вкл",WS_TABSTOP,114,textFont);
         fieldButton = addControl(L"BUTTON", L"ЭМ-поле", WS_TABSTOP | BS_PUSHBUTTON, 112, textFont);
         impactValue = addControl(L"STATIC", L"", SS_LEFT, impactValueId, valueFont);
         outcomeValue = addControl(L"STATIC", L"", SS_LEFT, outcomeId, textFont);
@@ -586,6 +590,8 @@ struct App {
         MoveWindow(closestValue, labelX, top + px(218), fieldWidth, px(21), TRUE);
         MoveWindow(compare, labelX, top + px(262), fieldWidth, px(132), TRUE);
         MoveWindow(quality, labelX, top + px(257), fieldWidth, px(132), TRUE);
+        MoveWindow(spinButton,labelX,top+px(301),fieldWidth/2,px(38),TRUE);
+        MoveWindow(jetButton,labelX+fieldWidth/2+px(4),top+px(301),fieldWidth/2-px(4),px(38),TRUE);
         MoveWindow(play, labelX, top + px(301), fieldWidth, px(38), TRUE);
         const int half = (fieldWidth - px(8)) / 2;
         MoveWindow(changeView, labelX, top + px(349), half, px(33), TRUE);
@@ -600,7 +606,7 @@ struct App {
     }
 
     void resetCamera() {
-        if (lensMode) lensCamera = Camera{0.20, 0.14, 1.0};
+        if (lensMode) lensCamera = Camera{0.20, 0.14, 1.0,lensCamera.spin,lensCamera.jets};
         else camera = Camera{};
         cameraChanged();
     }
@@ -627,7 +633,7 @@ struct App {
             SetWindowTextW(rotation, L"Автоповорот");
             if (lensMode) lensRenderer.cancel();
         } else {
-            if (!SetTimer(window, rotationTimer, 33, nullptr)) return;
+            if (!SetTimer(window, rotationTimer, 16, nullptr)) return;
             autoRotating = true;
             rotationUpdatedAt = std::chrono::steady_clock::now();
             SetWindowTextW(rotation, L"Остановить");
@@ -657,6 +663,8 @@ struct App {
         for (HWND control : {slider, compare, play, impactValue, outcomeValue, closestValue}) {
             ShowWindow(control, lensMode ? SW_HIDE : SW_SHOW);
         }
+        ShowWindow(spinButton,lensMode?SW_SHOW:SW_HIDE);
+        ShowWindow(jetButton,lensMode?SW_SHOW:SW_HIDE);
         ShowWindow(quality, lensMode ? SW_SHOW : SW_HIDE);
         SetWindowTextW(changeView, lensMode ? L"Траектории" : L"Вид из камеры");
     }
@@ -1032,7 +1040,7 @@ struct App {
         fill(dc, bounds, background);
         SetBkMode(dc, TRANSPARENT);
         textAt(dc, px(24), px(17), L"Свет у чёрной дыры", titleFont, ink);
-        textAt(dc, px(26), px(69), L"Трёхмерная симуляция в модели Шварцшильда", textFont, muted);
+        textAt(dc, px(26), px(69), lensMode && lensCamera.spin!=0 ? L"Вращающаяся чёрная дыра · Керр" : L"Чёрная дыра · Шварцшильд", textFont, muted);
 
         fill(dc, panel, border);
         const RECT inside{panel.left + 1, panel.top + 1, panel.right - 1, panel.bottom - 1};
@@ -1146,7 +1154,7 @@ struct App {
     Camera lensCamera{0.20, 0.14, 1.0};
     HWND changeView{};
     HWND quality{};
-    HWND rotation{}, fieldButton{};
+    HWND rotation{}, fieldButton{}, spinButton{}, jetButton{};
     std::size_t qualityIndex{1};
     bool lensMode{true};
     bool autoRotating{};
@@ -1264,6 +1272,19 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (LOWORD(wParam) == playId) app->toggleAnimation();
                 if (LOWORD(wParam) == resetId) app->resetCamera();
                 if (LOWORD(wParam) == viewId) app->toggleView();
+                if (LOWORD(wParam)==113) {
+                    auto& spin=app->lensCamera.spin;
+                    spin=spin>0 ? -0.85 : (spin<0 ? 0.0 : 0.85);
+                    SetWindowTextW(app->spinButton,spin>0?L"Спин +0.85":(spin<0?L"Спин −0.85":L"Спин 0"));
+                    InvalidateRect(window,nullptr,FALSE);
+                    app->cameraChanged();
+                }
+                if (LOWORD(wParam)==114) {
+                    auto& jets=app->lensCamera.jets;
+                    jets=!jets;
+                    SetWindowTextW(app->jetButton,jets?L"Джеты: вкл":L"Джеты: выкл");
+                    app->cameraChanged();
+                }
                 if (LOWORD(wParam) == 112) em::openWindow(window);
                 if (LOWORD(wParam) == rotationId) app->toggleAutoRotation();
             }
