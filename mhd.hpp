@@ -6,6 +6,7 @@ constexpr float spacing=0.4f, dt=0.04f;
 struct Grid {
     Cell *a{}, *b{};
     unsigned* image{};
+    float* samples{};
     int steps{};
     bool start();
     bool advance();

@@ -77,7 +77,38 @@ __global__ void evolve(const Cell* old,Cell* next,int step) {
     next[i]=n;
 }
 __device__ float vel(const Cell* a,int i,int k){return a[i].m[k]/a[i].density;}
-__global__ void frame(const Cell* a,unsigned* out,int side,float yaw,float tilt,float span,int mode) {
+// Вычисляем диагностический цвет один раз на ячейку, затем интерполируем
+// непрозрачность и взвешенную яркость в каждой точке луча.
+__global__ void prepare(const Cell* a,float2* samples,int mode) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=cells)return;
+    int x=i%nx,y=i/nx%ny,z=i/(nx*ny);
+    float X=(x+.5f-nx/2)*spacing,Y=(y+.5f-ny/2)*spacing;
+    Cell c=a[index(x,y,z)];
+    float weight=fmaxf(0,c.density-.033f)*.1f;
+    float value=0;
+    if(mode==0) value=fminf(1,fmaxf(0,-(X*c.m[0]+Y*c.m[1])/(fmaxf(1,hypotf(X,Y))*c.density)*9));
+    if(mode==1){
+        float curl=(vel(a,index(x+1,y,z),1)-vel(a,index(x-1,y,z),1)
+                    -vel(a,index(x,y+1,z),0)+vel(a,index(x,y-1,z),0))/(2*spacing);
+        value=fminf(1,fabsf(curl)*7);
+    }
+    if(mode==2)value=fminf(1,sqrtf(c.b[0]*c.b[0]+c.b[1]*c.b[1]+c.b[2]*c.b[2])*50);
+    samples[i]=make_float2(weight,weight*value);
+}
+__device__ float2 sampleDisk(const float2* samples,float x,float y,float z) {
+    int ix=int(floorf(x)),iy=int(floorf(y)),iz=int(floorf(z));
+    float fx=x-ix,fy=y-iy,fz=z-iz;
+    float2 result=make_float2(0,0);
+    for(int k=0;k<2;++k) for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+        float w=(i?fx:1-fx)*(j?fy:1-fy)*(k?fz:1-fz);
+        float2 point=samples[index(ix+i,iy+j,iz+k)];
+        result.x+=w*point.x;
+        result.y+=w*point.y;
+    }
+    return result;
+}
+__global__ void frame(const float2* samples,unsigned* out,int side,float yaw,float tilt,float span) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=side*side)return;
     float u=((i%side+.5f)/side-.5f)*span,v=(.5f-(i/side+.5f)/side)*span;
     float sy=sinf(yaw),cy=cosf(yaw),st=sinf(tilt),ct=cosf(tilt),tr=1;
@@ -87,16 +118,9 @@ __global__ void frame(const Cell* a,unsigned* out,int side,float yaw,float tilt,
         if(X*X+Y*Y+Z*Z<4){tr=0;break;}
         int x=int(floorf(X/spacing+nx/2)),y=int(floorf(Y/spacing+ny/2)),z=int(floorf(Z/spacing+nz/2));
         if(x<0||x>=nx||y<0||y>=ny||z<0||z>=nz)continue;
-        Cell c=a[index(x,y,z)];
-        float weight=fmaxf(0,c.density-.033f)*.1f;
-        float value=0;
-        if(mode==0) value=fminf(1,fmaxf(0,-(X*c.m[0]+Y*c.m[1])/(fmaxf(1,hypotf(X,Y))*c.density)*9));
-        if(mode==1){
-            float curl=(vel(a,index(x+1,y,z),1)-vel(a,index(x-1,y,z),1)
-                        -vel(a,index(x,y+1,z),0)+vel(a,index(x,y-1,z),0))/(2*spacing);
-            value=fminf(1,fabsf(curl)*7);
-        }
-        if(mode==2)value=fminf(1,sqrtf(c.b[0]*c.b[0]+c.b[1]*c.b[1]+c.b[2]*c.b[2])*50);
+        float2 point=sampleDisk(samples,X/spacing+nx/2-.5f,Y/spacing+ny/2-.5f,Z/spacing+nz/2-.5f);
+        float weight=point.x;
+        float value=point.y/fmaxf(weight,1e-10f);
         float alpha=weight/(1+weight);
         red+=tr*alpha*(50+200*value); green+=tr*alpha*(100+92*value);
         blue+=tr*alpha*(210-150*value); tr*=1-alpha;
@@ -106,6 +130,7 @@ __global__ void frame(const Cell* a,unsigned* out,int side,float yaw,float tilt,
 bool Grid::start(){
     if(!a && cudaMalloc(&a,cells*sizeof(Cell))!=cudaSuccess)return false;
     if(!b && cudaMalloc(&b,cells*sizeof(Cell))!=cudaSuccess)return false;
+    if(!samples && cudaMalloc(&samples,cells*sizeof(float2))!=cudaSuccess)return false;
     if(!image && cudaMalloc(&image,512*512*sizeof(unsigned))!=cudaSuccess)return false;
     init<<<(cells+255)/256,256>>>(a);steps=0;
     return cudaGetLastError()==cudaSuccess && cudaDeviceSynchronize()==cudaSuccess;
@@ -116,8 +141,11 @@ bool Grid::advance(){
     ++steps;std::swap(a,b);return true;
 }
 bool Grid::render(unsigned* host,int side,float yaw,float tilt,float span,int mode){
-    frame<<<(side*side+255)/256,256>>>(a,image,side,yaw,tilt,span,mode);
+    auto* volume=reinterpret_cast<float2*>(samples);
+    prepare<<<(cells+255)/256,256>>>(a,volume,mode);
+    if(cudaGetLastError()!=cudaSuccess)return false;
+    frame<<<(side*side+255)/256,256>>>(volume,image,side,yaw,tilt,span);
     return cudaGetLastError()==cudaSuccess && cudaMemcpy(host,image,side*side*sizeof(unsigned),cudaMemcpyDeviceToHost)==cudaSuccess;
 }
-Grid::~Grid(){if(a)cudaFree(a);if(b)cudaFree(b);if(image)cudaFree(image);}
+Grid::~Grid(){if(a)cudaFree(a);if(b)cudaFree(b);if(image)cudaFree(image);if(samples)cudaFree(samples);}
 }

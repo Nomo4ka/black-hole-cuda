@@ -70,7 +70,7 @@ inline unsigned diskPixel(float x,float y,Orbit const& c) {
     float start=sqrtf(46*46-b2);
     float stop=b2<4 ? sqrtf(4-b2) : -start;
     float red=0,green=0,blue=0,trans=1;
-    for(float d=start-0.4f;d>=stop;d-=0.8f) {
+    for(float d=start-0.2f;d>=stop;d-=0.4f) {
         float h=d*c.cosTilt-y*c.sinTilt;
         float z=d*c.sinTilt+y*c.cosTilt;
         float px=h*c.cosYaw-x*c.sinYaw, py=h*c.sinYaw+x*c.cosYaw;
@@ -106,11 +106,12 @@ inline unsigned diskPixel(float x,float y,Orbit const& c) {
         float wave=fabsf(field)*0.82f;
         float later=fabsf(echo)*0.82f;
         float norm=disk+wave+spot+later;
-        float weight=trans/(1+norm);
+        float weight=trans/(1+sqrtf(1+norm));
+        weight/=sqrtf(1+norm);
         red+=weight*(disk*190+spot*255+later*180+wave*(field>0?255:38));
         green+=weight*(disk*104+spot*242+later*65+wave*(field>0?75:165));
         blue+=weight*(disk*32+spot*185+later*255+wave*(field>0?53:255));
-        trans=weight;
+        trans-=weight*norm;
         if(trans<0.015f) break;
     }
     float bg=b2<4 ? 1.f : 9.f;

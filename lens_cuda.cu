@@ -37,7 +37,18 @@ __global__ void traceRows(lens::View<float> view, lens::View<double> preciseView
     if (impactSquared >= lower * lower && impactSquared <= upper * upper) {
         const double preciseX = (2.0 * x + 1.0) / width - 1.0;
         const double preciseY = (2.0 * y + 1.0) / fullHeight - 1.0;
-        pixel = lens::tracePixel(preciseView, preciseX, preciseY);
+        // У границы тени усредняем четыре направления внутри пикселя.
+        int red=0, green=0, blue=0;
+        for (int sample=0; sample<4; ++sample) {
+            double dx=(sample & 1 ? 0.5 : -0.5)/width;
+            double dy=(sample & 2 ? 0.5 : -0.5)/fullHeight;
+            auto color=lens::tracePixel(preciseView, preciseX+dx, preciseY+dy);
+            red+=color.red;
+            green+=color.green;
+            blue+=color.blue;
+        }
+        pixel={static_cast<unsigned char>((red+2)/4), static_cast<unsigned char>((green+2)/4),
+               static_cast<unsigned char>((blue+2)/4)};
     } else {
         pixel = lens::tracePixel(view, screenX, screenY);
     }

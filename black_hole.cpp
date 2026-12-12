@@ -370,7 +370,7 @@ private:
                 if (job.animated) {
                     limits = qualityLevels[std::min(job.quality, std::size_t{1})];
                 } else {
-                    limits = preview ? Resolution{640, 360, nullptr} : qualityLevels[job.quality];
+                    limits = preview ? Resolution{1280, 720, nullptr} : qualityLevels[job.quality];
                 }
             } else {
                 limits = job.animated ? Resolution{480, 270, nullptr}
@@ -388,8 +388,8 @@ private:
         std::shared_ptr<LensFrame> frame;
         if (accelerator.available()) {
             frame = makeFrame(true);
-            // Полосы ограничивают задержку отмены кадра и размер буфера копирования с GPU.
-            constexpr int stripHeight = 128;
+            // Быстрый кадр передаём за один раз. Детальный кадр можно отменить между полосами.
+            const int stripHeight = preview ? frame->height : 128;
             for (int row = 0; row < frame->height; row += stripHeight) {
                 if (abandoned()) return;
                 Pixel* target = frame->pixels.data() + static_cast<std::size_t>(row) * frame->width;

@@ -53,7 +53,7 @@ struct FieldView {
     void render() {
         #ifdef BLACK_HOLE_CUDA
         if(gridView){
-            imageSide=384;
+            imageSide=side;
             if(!gridError)gridError=!grid.render(pixels.data(),imageSide,yaw,tilt,span*.50f,diagnostic);
             if(gridError)std::fill(pixels.begin(),pixels.end(),0);
             return;
@@ -187,12 +187,20 @@ inline LRESULT CALLBACK fieldProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps{};
         HDC dc=BeginPaint(w,&ps);
         RECT rc{}; GetClientRect(w,&rc);
-        FillRect(dc,&rc,(HBRUSH)GetStockObject(BLACK_BRUSH));
+
         if (v) {
             v->render();
             int side=std::max(0,int(std::min(rc.right,rc.bottom-94)));
             BITMAPINFO info{};
             info.bmiHeader={sizeof(BITMAPINFOHEADER),v->imageSide,-v->imageSide,1,32,BI_RGB};
+            // Очищаем только поля окна, сохраняя прошлый кадр до вывода нового.
+            int left=(rc.right-side)/2;
+            int saved=SaveDC(dc);
+            ExcludeClipRect(dc,left,92,left+side,92+side);
+            FillRect(dc,&rc,(HBRUSH)GetStockObject(BLACK_BRUSH));
+            RestoreDC(dc,saved);
+            SetStretchBltMode(dc,HALFTONE);
+            SetBrushOrgEx(dc,0,0,nullptr);
             StretchDIBits(dc,(rc.right-side)/2,92,side,side,0,0,v->imageSide,v->imageSide,
                           v->pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);
             wchar_t label[160];
